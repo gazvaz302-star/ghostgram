@@ -1,0 +1,102 @@
+
+workflows:
+  ghostgram-ios:
+    name: Ghostgram iOS IPA
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+
+    environment:
+      xcode: latest
+
+    scripts:
+      - name: Prepare source and Xcode
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+
+          SOURCE_DIR="/Users/Shared/telegram-ios"
+
+          mkdir -p /Users/Shared
+          rm -rf "$SOURCE_DIR"
+          ditto "$CM_BUILD_DIR" "$SOURCE_DIR"
+
+          cd "$SOURCE_DIR"
+
+          XCODE_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+
+          XCODE_APP="/Applications/Xcode_${XCODE_VERSION}.app"
+
+          if [ ! -d "$XCODE_APP" ]; then
+            echo "Required Xcode not found: $XCODE_APP"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+
+      - name: Build Ghostgram IPA
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+
+          SOURCE_DIR="/Users/Shared/telegram-ios"
+          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+
+          cd "$SOURCE_DIR"
+
+          BUILD_NUMBER_OFFSET=0
+          if [ -f build_number_offset ]; then
+            BUILD_NUMBER_OFFSET=$(cat build_number_offset)
+          fi
+
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+          BUILD_NUMBER=$((COMMIT_COUNT + BUILD_NUMBER_OFFSET))
+
+          APP_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')
+
+          echo "Building version: $APP_VERSION"
+          echo "Build number: $BUILD_NUMBER"
+
+          python3 build-system/Make/ImportCertificates.py \
+            --path build-system/fake-codesigning/certs
+
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            build \
+            --configurationPath="build-system/appstore-configuration.json" \
+            --codesigningInformationPath="build-system/fake-codesigning" \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER"
+
+          OUTPUT_PATH="$CM_BUILD_DIR/build/artifacts"
+          mkdir -p "$OUTPUT_PATH"
+
+          shopt -s nullglob
+
+          IPA_FILES=(bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa)
+
+          if [ ${#IPA_FILES[@]} -eq 0 ]; then
+            echo "ERROR: Telegram.ipa was not generated"
+            exit 1
+          fi
+
+          cp "${IPA_FILES[0]}" "$OUTPUT_PATH/Telegram.ipa"
+
+          mkdir -p "$CM_BUILD_DIR/build/DSYMs"
+
+          DSYM_FILES=(bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/*.dSYM)
+
+          for f in "${DSYM_FILES[@]}"; do
+            cp -R "$f" "$CM_BUILD_DIR/build/DSYMs/"
+          done
+
+          if [ -n "$(ls -A "$CM_BUILD_DIR/build/DSYMs" 2>/dev/null)" ]; then
+            cd "$CM_BUILD_DIR"
+            zip -qr "$OUTPUT_PATH/Telegram.DSYMs.zip" build/DSYMs
+          fi
+
+          echo "IPA successfully collected"
+
+    artifacts:
+      - build/artifacts/*.ipa
+      - build/artifacts/*.zip
